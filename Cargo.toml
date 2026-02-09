@@ -20,7 +20,7 @@ json-result = "0.1"
 
 [dev-dependencies]
 rand = "0.9"
-tempfile = "3.23"
+tempfile = "3.25"
 
 [profile.release]
 opt-level = "z"          # optimize for minimum size
