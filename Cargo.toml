@@ -19,7 +19,7 @@ serde_repr = "0.1"
 json-result = "0.1"
 
 [dev-dependencies]
-rand = "0.9"
+rand = "0.10"
 tempfile = "3.23"
 
 [profile.release]
