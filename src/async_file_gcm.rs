@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use anyhow::{Result, anyhow};
+use openssl::hash::MessageDigest;
 use openssl::pkcs5;
 use openssl::rand::rand_bytes;
 use openssl::symm::{Cipher, Crypter, Mode};
@@ -14,24 +15,20 @@ const NONCE_LEN: usize = 12; // Recommended nonce size for GCM
 const KEY_LEN: usize = 32;
 const TAG_LEN: usize = 16;
 
-// scrypt parameters (adjust based on your security requirements)
-const SCRYPT_N: u64 = 16384;
-const SCRYPT_R: u64 = 8;
-const SCRYPT_P: u64 = 1;
-const SCRYPT_MAXMEM: u64 = 512 * 1024 * 1024;
+// PBKDF2 parameters (FIPS-compatible KDF)
+const PBKDF2_ITER: usize = 100_000; // tune to target hardware
 
 async fn derive_key_scrypt(password: &str, salt: &[u8]) -> Result<Vec<u8>> {
+    // PBKDF2-HMAC-SHA256 for FIPS compatibility. Runs in blocking thread.
     let password = password.to_owned();
     let salt = salt.to_vec();
     let key = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
         let mut key = vec![0u8; KEY_LEN];
-        pkcs5::scrypt(
+        pkcs5::pbkdf2_hmac(
             password.as_bytes(),
             &salt,
-            SCRYPT_N,
-            SCRYPT_R,
-            SCRYPT_P,
-            SCRYPT_MAXMEM,
+            PBKDF2_ITER,
+            MessageDigest::sha256(),
             &mut key,
         )?;
         Ok(key)
