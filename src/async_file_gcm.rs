@@ -5,7 +5,7 @@ use openssl::pkcs5;
 use openssl::rand::rand_bytes;
 use openssl::symm::{Cipher, Crypter, Mode};
 use tokio::fs::File;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncReadExt, BufReader};
 use tokio::sync::mpsc::Sender;
 use tokio::time::{Duration, Instant};
 
@@ -20,17 +20,25 @@ const SCRYPT_R: u64 = 8;
 const SCRYPT_P: u64 = 1;
 const SCRYPT_MAXMEM: u64 = 512 * 1024 * 1024;
 
-fn derive_key_scrypt(password: &str, salt: &[u8]) -> Result<Vec<u8>> {
-    let mut key = vec![0u8; KEY_LEN];
-    pkcs5::scrypt(
-        password.as_bytes(),
-        salt,
-        SCRYPT_N,
-        SCRYPT_R,
-        SCRYPT_P,
-        SCRYPT_MAXMEM,
-        &mut key,
-    )?;
+async fn derive_key_scrypt(password: &str, salt: &[u8]) -> Result<Vec<u8>> {
+    let password = password.to_owned();
+    let salt = salt.to_vec();
+    let key = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        let mut key = vec![0u8; KEY_LEN];
+        pkcs5::scrypt(
+            password.as_bytes(),
+            &salt,
+            SCRYPT_N,
+            SCRYPT_R,
+            SCRYPT_P,
+            SCRYPT_MAXMEM,
+            &mut key,
+        )?;
+        Ok(key)
+    })
+    .await
+    .map_err(|e| anyhow!(e))??;
+
     Ok(key)
 }
 
@@ -67,60 +75,70 @@ pub async fn encrypt_file(
     rand_bytes(&mut salt)?;
     rand_bytes(&mut nonce)?;
 
-    let key = derive_key_scrypt(password, &salt)?;
+    let key = derive_key_scrypt(password, &salt).await?;
 
     let cipher = Cipher::aes_256_gcm();
 
-    let mut crypter = Crypter::new(cipher, Mode::Encrypt, &key, Some(&nonce))?;
-    crypter.pad(false); // GCM does not use padding
+    let input = input_path.to_path_buf();
+    let output = output_path.to_path_buf();
+    let salt_bytes = salt.to_vec();
+    let nonce_bytes = nonce.to_vec();
+    let tx = progress_tx.clone();
 
-    let mut infile = BufReader::new(File::open(input_path).await?);
-    let mut outfile = BufWriter::new(File::create(output_path).await?);
+    // Offload the CPU-heavy streaming Crypto I/O to a blocking thread
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        use std::fs::File as StdFile;
+        use std::io::{BufReader as StdBufReader, BufWriter as StdBufWriter, Read, Write};
 
-    // Write salt and nonce at the start of output
-    outfile.write_all(&salt).await?;
-    outfile.write_all(&nonce).await?;
+        let mut crypter = Crypter::new(cipher, Mode::Encrypt, &key, Some(&nonce_bytes))?;
+        crypter.pad(false);
 
-    let mut buffer = [0u8; 4096];
-    let mut ciphertext_chunk = vec![0u8; 4096 + cipher.block_size()];
+        let mut infile = StdBufReader::new(StdFile::open(&input)?);
+        let mut outfile = StdBufWriter::new(StdFile::create(&output)?);
 
-    let metadata = tokio::fs::metadata(input_path).await?;
-    let total_bytes = metadata.len() as usize;
-    let mut total_bytes_read = 0u64 as usize;
-    // --- PROGRESS THROTTLE ---
-    let mut last_sent = Instant::now();
-    loop {
-        let count = infile.read(&mut buffer).await?;
-        if count == 0 {
-            break;
+        // Write salt and nonce at the start of output
+        outfile.write_all(&salt_bytes)?;
+        outfile.write_all(&nonce_bytes)?;
+
+        let total_bytes = std::fs::metadata(&input)?.len() as usize;
+        let mut total_bytes_read = 0usize;
+
+        let mut buffer = [0u8; 4096];
+        let mut ciphertext_chunk = vec![0u8; 4096 + cipher.block_size()];
+
+        let mut last_sent = Instant::now();
+        loop {
+            let count = infile.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            total_bytes_read += count;
+            let len = crypter.update(&buffer[..count], &mut ciphertext_chunk)?;
+            outfile.write_all(&ciphertext_chunk[..len])?;
+
+            if last_sent.elapsed() >= interval {
+                // Blocking send is appropriate here
+                let _ = tx.blocking_send(Progress(total_bytes_read, total_bytes));
+                last_sent = Instant::now();
+            }
         }
-        total_bytes_read += count;
-        let len = crypter.update(&buffer[..count], &mut ciphertext_chunk)?;
-        outfile.write_all(&ciphertext_chunk[..len]).await?;
 
-        // Send progress only every specified interval
-        if last_sent.elapsed() >= interval {
-            progress_tx
-                .send(Progress(total_bytes_read, total_bytes))
-                .await?;
-            last_sent = Instant::now();
-        }
-    }
-    // Finalize encryption (writes any remaining data)
-    let len = crypter.finalize(&mut ciphertext_chunk)?;
-    outfile.write_all(&ciphertext_chunk[..len]).await?;
+        let len = crypter.finalize(&mut ciphertext_chunk)?;
+        outfile.write_all(&ciphertext_chunk[..len])?;
 
-    // Get and write authentication tag at the end
-    // Read the tag at the end of file
-    let mut tag = [0u8; TAG_LEN];
-    crypter.get_tag(&mut tag)?;
-    outfile.write_all(&tag).await?;
+        let mut tag = [0u8; TAG_LEN];
+        crypter.get_tag(&mut tag)?;
+        outfile.write_all(&tag)?;
 
-    outfile.flush().await?;
+        outfile.flush()?;
 
-    progress_tx
-        .send(Progress(total_bytes_read, total_bytes))
-        .await?;
+        let _ = tx.blocking_send(Progress(total_bytes_read, total_bytes));
+
+        Ok(())
+    })
+    .await
+    .map_err(|e| anyhow!(e))??;
+
     Ok(())
 }
 
@@ -133,71 +151,84 @@ pub async fn decrypt_file(
     progress_tx: Sender<Progress>,
     interval: Duration,
 ) -> Result<()> {
+    // Read salt and nonce from file start (async) so we can derive key without blocking
     let mut infile = BufReader::new(File::open(input_path).await?);
-
-    // Read salt and nonce from file start
     let mut salt = [0u8; SALT_LEN];
     infile.read_exact(&mut salt).await?;
     let mut nonce = [0u8; NONCE_LEN];
     infile.read_exact(&mut nonce).await?;
 
-    // Determine file length to find where tag is located
     let metadata = infile.get_ref().metadata().await?;
     let file_size = metadata.len();
-
-    // Calculate ciphertext size: total - salt - nonce - tag
     let ciphertext_len = file_size as usize - SALT_LEN - NONCE_LEN - TAG_LEN;
     let total_bytes = ciphertext_len;
 
-    let key = derive_key_scrypt(password, &salt)?;
+    let key = derive_key_scrypt(password, &salt).await?;
 
-    let cipher = Cipher::aes_256_gcm();
+    let input = input_path.to_path_buf();
+    let output = output_path.to_path_buf();
+    let tx = progress_tx.clone();
+    let nonce_bytes = nonce.to_vec();
+    let key_bytes = key.clone();
 
-    let mut crypter = Crypter::new(cipher, Mode::Decrypt, &key, Some(&nonce))?;
-    crypter.pad(false);
+    // Offload decryption streaming to blocking thread
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        use std::fs::File as StdFile;
+        use std::io::{
+            BufReader as StdBufReader, BufWriter as StdBufWriter, Read, Seek, SeekFrom, Write,
+        };
 
-    let mut outfile = BufWriter::new(File::create(output_path).await?);
+        let cipher = Cipher::aes_256_gcm();
+        let mut crypter = Crypter::new(cipher, Mode::Decrypt, &key_bytes, Some(&nonce_bytes))?;
+        crypter.pad(false);
 
-    // Buffer for reading ciphertext chunks
-    let mut buffer = vec![0u8; 4096];
-    // Buffer for decrypted plaintext output
-    let mut plaintext_chunk = vec![0u8; 4096 + cipher.block_size()];
+        let mut infile = StdBufReader::new(StdFile::open(&input)?);
+        // Seek to position just after salt+nonce
+        infile.seek(SeekFrom::Start((SALT_LEN + NONCE_LEN) as u64))?;
 
-    // Read ciphertext chunks until just before tag
-    let mut total_read = 0usize;
-    // --- PROGRESS THROTTLE ---
-    let mut last_sent = Instant::now();
-    while total_read < ciphertext_len {
-        let to_read = std::cmp::min(4096, ciphertext_len - total_read);
-        let read_bytes = infile.read(&mut buffer[..to_read]).await?;
-        if read_bytes == 0 {
-            return Err(anyhow!("Unexpected end of file while reading ciphertext"));
+        let mut outfile = StdBufWriter::new(StdFile::create(&output)?);
+
+        let mut buffer = vec![0u8; 4096];
+        let mut plaintext_chunk = vec![0u8; 4096 + cipher.block_size()];
+
+        let mut total_read = 0usize;
+        let mut last_sent = Instant::now();
+
+        while total_read < ciphertext_len {
+            let to_read = std::cmp::min(4096, ciphertext_len - total_read);
+            let read_bytes = infile.read(&mut buffer[..to_read])?;
+            if read_bytes == 0 {
+                return Err(anyhow!("Unexpected end of file while reading ciphertext"));
+            }
+            total_read += read_bytes;
+
+            let len = crypter.update(&buffer[..read_bytes], &mut plaintext_chunk)?;
+            outfile.write_all(&plaintext_chunk[..len])?;
+
+            if last_sent.elapsed() >= interval {
+                let _ = tx.blocking_send(Progress(total_read, total_bytes));
+                last_sent = Instant::now();
+            }
         }
-        total_read += read_bytes;
 
-        let len = crypter.update(&buffer[..read_bytes], &mut plaintext_chunk)?;
-        outfile.write_all(&plaintext_chunk[..len]).await?;
+        // Read tag at end of file
+        let mut tag = [0u8; TAG_LEN];
+        infile.read_exact(&mut tag)?;
+        crypter.set_tag(&tag)?;
 
-        // Send progress only every specified interval
-        if last_sent.elapsed() >= interval {
-            progress_tx.send(Progress(total_read, total_bytes)).await?;
-            last_sent = Instant::now();
-        }
-    }
-    // Read the tag at the end of file
-    let mut tag = [0u8; TAG_LEN];
-    infile.read_exact(&mut tag).await?;
-    crypter.set_tag(&tag)?;
+        let len = crypter
+            .finalize(&mut plaintext_chunk)
+            .map_err(|_| anyhow!("Decryption failed: authentication tag mismatch"))?;
+        outfile.write_all(&plaintext_chunk[..len])?;
+        outfile.flush()?;
 
-    // Finalize decryption (checks authentication)
-    let len = crypter
-        .finalize(&mut plaintext_chunk)
-        .map_err(|_| anyhow!("Decryption failed: authentication tag mismatch"))?;
-    outfile.write_all(&plaintext_chunk[..len]).await?;
+        let _ = tx.blocking_send(Progress(total_read, total_bytes));
 
-    outfile.flush().await?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| anyhow!(e))??;
 
-    progress_tx.send(Progress(total_read, total_bytes)).await?;
     Ok(())
 }
 
@@ -292,6 +323,140 @@ mod tests {
         // Validate decrypted content matches original
         let decrypted_data = tokio::fs::read(&decrypted_path).await?;
         assert_eq!(decrypted_data, test_data);
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_encrypt_does_not_block_runtime() -> Result<()> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const CHUNK_SIZE: usize = 64 * 1024; // 64 KB
+        const NUM_CHUNKS: usize = 128; // ~8 MB
+        let chunk = vec![0xCDu8; CHUNK_SIZE];
+
+        let temp_dir = TempDir::new()?;
+        let plain_path = temp_dir.path().join("plain.bin");
+        let encrypted_path = temp_dir.path().join("enc.bin");
+
+        // generate file
+        let mut f = tokio::fs::File::create(&plain_path).await?;
+        for _ in 0..NUM_CHUNKS {
+            f.write_all(&chunk).await?;
+        }
+        f.flush().await?;
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let c = counter.clone();
+
+        // background monitor ticks every 10ms
+        let monitor = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(10));
+            loop {
+                interval.tick().await;
+                c.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        // run encryption
+        let (tx, mut _rx) = mpsc::channel::<Progress>(8);
+        let enc_handle = tokio::spawn(async move {
+            encrypt_file(
+                &plain_path,
+                &encrypted_path,
+                "pw",
+                tx,
+                Duration::from_millis(200),
+            )
+            .await
+        });
+
+        enc_handle.await??;
+
+        // read ticks
+        let ticks = counter.load(Ordering::SeqCst);
+        monitor.abort();
+
+        // expect monitor ticked at least a few times during encryption
+        assert!(
+            ticks >= 5,
+            "Monitor ticks too low: {} (runtime may have been blocked)",
+            ticks
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_decrypt_does_not_block_runtime() -> Result<()> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const CHUNK_SIZE: usize = 64 * 1024; // 64 KB
+        const NUM_CHUNKS: usize = 128; // ~8 MB
+        let chunk = vec![0xEFu8; CHUNK_SIZE];
+
+        let temp_dir = TempDir::new()?;
+        let plain_path = temp_dir.path().join("plain2.bin");
+        let encrypted_path = temp_dir.path().join("enc2.bin");
+        let decrypted_path = temp_dir.path().join("dec2.bin");
+
+        // generate file
+        let mut f = tokio::fs::File::create(&plain_path).await?;
+        for _ in 0..NUM_CHUNKS {
+            f.write_all(&chunk).await?;
+        }
+        f.flush().await?;
+
+        // create encrypted file first
+        let (tx1, mut _rx1) = mpsc::channel::<Progress>(8);
+        encrypt_file(
+            &plain_path,
+            &encrypted_path,
+            "pw",
+            tx1,
+            Duration::from_millis(200),
+        )
+        .await?;
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let c = counter.clone();
+
+        // background monitor ticks every 10ms
+        let monitor = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(10));
+            loop {
+                interval.tick().await;
+                c.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        // run decryption
+        let (tx2, mut _rx2) = mpsc::channel::<Progress>(8);
+        let dec_handle = tokio::spawn(async move {
+            decrypt_file(
+                &encrypted_path,
+                &decrypted_path,
+                "pw",
+                tx2,
+                Duration::from_millis(200),
+            )
+            .await
+        });
+
+        dec_handle.await??;
+
+        // read ticks
+        let ticks = counter.load(Ordering::SeqCst);
+        monitor.abort();
+
+        // expect monitor ticked at least a few times during decryption
+        assert!(
+            ticks >= 5,
+            "Monitor ticks too low: {} (runtime may have been blocked)",
+            ticks
+        );
 
         Ok(())
     }
